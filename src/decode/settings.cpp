@@ -52,7 +52,7 @@ uint32_t Settings::hash() const {
 }
 unsigned Settings::sources() const {
     switch (protocol) {
-    case Protocol::Uart: case Protocol::Rs232: case Protocol::Lin: case Protocol::OneWire: case Protocol::Ws2812: case Protocol::Ir: case Protocol::Mavlink: case Protocol::Sbus: case Protocol::Crsf: case Protocol::Dshot: return 1u << channel;
+    case Protocol::Uart: case Protocol::Rs232: case Protocol::Lin: case Protocol::OneWire: case Protocol::Ws2812: case Protocol::Ir: case Protocol::Mavlink: case Protocol::Sbus: case Protocol::Crsf: case Protocol::Dshot: case Protocol::UsbPd: return 1u << channel;
     case Protocol::Rs485: case Protocol::Dmx512: case Protocol::Modbus: return rs485.source == Rs485Source::Difference ? 3u : 1u << channel;
     case Protocol::I2c: case Protocol::Spi: case Protocol::Mdio: return 3;
     case Protocol::Can: return can.source == CanSource::Difference ? 3u : can.source == CanSource::RxdCh2 ? 2u : 1u;
@@ -66,17 +66,17 @@ bool Settings::operator==(const Settings &o) const {
            rs485 == o.rs485 && sbusNormal == o.sbusNormal && dshotBidirectional == o.dshotBidirectional;
 }
 const char *Protocols::name(Protocol p) {
-    static constexpr const char *names[] = {"Off", "UART (TTL)", "I2C", "SPI", "LIN", "CAN", "RS-232", "RS-485", "DMX512", "1-Wire", "Modbus RTU", "WS2812", "IR remote", "MDIO", "MAVLink", "SBUS", "CRSF", "DShot"};
+    static constexpr const char *names[] = {"Off", "UART (TTL)", "I2C", "SPI", "LIN", "CAN", "RS-232", "RS-485", "DMX512", "1-Wire", "Modbus RTU", "WS2812", "IR remote", "MDIO", "MAVLink", "SBUS", "CRSF", "DShot", "USB PD"};
     static_assert(sizeof names / sizeof *names == unsigned(Protocol::Count), "a name per protocol");
     return unsigned(p) < unsigned(Protocol::Count) ? names[unsigned(p)] : "?";
 }
 const char *Protocols::key(Protocol p) {
-    static constexpr const char *keys[] = {"off", "uart", "i2c", "spi", "lin", "can", "rs232", "rs485", "dmx512", "onewire", "modbus", "ws2812", "ir", "mdio", "mavlink", "sbus", "crsf", "dshot"};
+    static constexpr const char *keys[] = {"off", "uart", "i2c", "spi", "lin", "can", "rs232", "rs485", "dmx512", "onewire", "modbus", "ws2812", "ir", "mdio", "mavlink", "sbus", "crsf", "dshot", "usbpd"};
     static_assert(sizeof keys / sizeof *keys == unsigned(Protocol::Count), "a key per protocol");
     return unsigned(p) < unsigned(Protocol::Count) ? keys[unsigned(p)] : "";
 }
 unsigned Protocols::family(Protocol p) {
-    static constexpr uint8_t families[] = {0, 1, 2, 3, 4, 5, 1, 1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    static constexpr uint8_t families[] = {0, 1, 2, 3, 4, 5, 1, 1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     static_assert(sizeof families == unsigned(Protocol::Count), "a family per protocol");
     return unsigned(p) < unsigned(Protocol::Count) ? families[unsigned(p)] : 0;
 }

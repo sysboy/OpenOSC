@@ -7,6 +7,7 @@
 #include "openosc/decode/protocols/modbus.hpp"
 #include "openosc/decode/protocols/crsf.hpp"
 #include "openosc/decode/protocols/dshot.hpp"
+#include "openosc/decode/protocols/usb_pd.hpp"
 #include "openosc/decode/protocols/ws2812.hpp"
 #include "openosc/decode/protocols/ir.hpp"
 #include "openosc/decode/protocols/mdio.hpp"
@@ -89,6 +90,9 @@ const char *kindName(uint8_t kind) {
     case DshotFrame: return "dshot_frame";
     case DshotFragment: return "dshot_fragment";
     case DshotTelemetry: return "dshot_telemetry";
+    case UsbPdMessage: return "usb_pd_message";
+    case UsbPdReset: return "usb_pd_reset";
+    case UsbPdFragment: return "usb_pd_fragment";
     default: return nullptr;
     }
 }
@@ -127,6 +131,8 @@ bool readable(const ResultSet &set, unsigned index, Protocol protocol) {
     CanFdView view;
     if (e.kind == CanFrame && !CanFdView::of(set, index, view)) return false; // Count, trailer, fields agree.
     if (!kindName(e.kind) || protocolOf(e.kind) != Protocols::family(protocol) || e.first > e.last) return false;
+    // A USB PD message whose CRC was compared keeps both CRCs (8 bytes) after its elements.
+    if (UsbPdDecoder::crcCompared(e) && (e.payload == 0xFFFF || unsigned(e.payload) + e.count + 8u > ResultSet::Pool)) return false;
     const unsigned width = formatWidth(e.format);
     if (width > DecodeEvent::Words16) return false;
     if (!e.count) return true;
@@ -408,6 +414,7 @@ bool DecodeCsvStream::simple(unsigned column, const DecodeEvent &e) {
     const bool known = can && (fd || v.dlcKnown);
     // ACK seen dominant (see canAcked); an FD frame also through its whole tail.
     const bool acked = can && canAcked(e) && (!fd || v.stop == canfd::Stop::Complete);
+    uint32_t pdReceived = 0, pdCalculated = 0; // USB PD: the CRC-32 stored after the message's bytes.
     const unsigned crcBits = !known ? 0u : !fd ? 15u : v.dlcKnown ? (v.dlc > 10 ? 21u : 17u) : 0u;
     switch (column) {
     case EventIndex: integer(event_); break;
@@ -434,6 +441,9 @@ bool DecodeCsvStream::simple(unsigned column, const DecodeEvent &e) {
         else if (e.kind == CrsfFrame) hex(CrsfDecoder::type(e), 2); // The frame type.
         else if (e.kind == DshotFrame) hex(DshotDecoder::throttle(e), 3); // The throttle value.
         else if (e.kind == DshotTelemetry) hex(DshotDecoder::value12(e), 3); // The 12-bit reply value.
+        // USB PD: the ordered set (SOP 0 .. SOP''_Debug 4) above the 16-bit header; a reset's kind (1 Hard, 2 Cable).
+        else if (e.kind == UsbPdMessage && UsbPdDecoder::headerKnown(e)) hex(e.field & 0x7FFFFu, 5);
+        else if (e.kind == UsbPdReset) hex(UsbPdDecoder::resetKind(e), 1);
         else if (e.kind == Ws2812Pixel) hex(Ws2812Decoder::led(e), 4); // The LED number.
         else if (e.kind == IrNecFrame && IrDecoder::bits(e) >= 8) hex(IrDecoder::address(e), IrDecoder::addressBits(e) / 4);
         else if (e.kind == IrRc5Frame || (e.kind == IrRc6Frame && !IrDecoder::rc6Mode(e))) hex(IrDecoder::address(e), 2);
@@ -448,6 +458,8 @@ bool DecodeCsvStream::simple(unsigned column, const DecodeEvent &e) {
         else if (e.kind == CrsfFrame) integer(8);
         else if (e.kind == DshotFrame) integer(11);
         else if (e.kind == DshotTelemetry) integer(12);
+        else if (e.kind == UsbPdMessage && UsbPdDecoder::headerKnown(e)) integer(19);
+        else if (e.kind == UsbPdReset) integer(2);
         else if (e.kind == Ws2812Pixel) integer(16);
         else if (e.kind == IrNecFrame && IrDecoder::bits(e) >= 8) integer(IrDecoder::addressBits(e));
         else if (e.kind == IrRc5Frame) integer(5);
@@ -474,6 +486,7 @@ bool DecodeCsvStream::simple(unsigned column, const DecodeEvent &e) {
         else if (e.kind == MavlinkFrame && MavlinkDecoder::crcChecked(e)) put("crc16_mavlink");
         else if (e.kind == CrsfFrame) put("crc8_dvbs2");
         else if (e.kind == DshotFrame) put("crc4_dshot");
+        else if (e.kind == UsbPdMessage && !UsbPdDecoder::continues(e)) put("crc32"); // On the CONT row.
         break;
     case CrcState:
         // CAN: the CRC sequence alone (a stuff count verdict is in sbc_parity / sbc_value).
@@ -485,6 +498,8 @@ bool DecodeCsvStream::simple(unsigned column, const DecodeEvent &e) {
         else if (e.kind == MavlinkFrame) put(!MavlinkDecoder::crcChecked(e) ? "not_checked" : e.flags & CheckFailed ? "failed" : "ok");
         else if (e.kind == CrsfFrame) put(e.flags & NotChecked ? "not_checked" : e.flags & CheckFailed ? "failed" : "ok");
         else if (e.kind == DshotFrame) put(e.flags & CheckFailed ? "failed" : "ok");
+        else if (e.kind == UsbPdMessage && !UsbPdDecoder::continues(e)) // A long message's: on its CONT row.
+            put(!UsbPdDecoder::crcCompared(e) ? "not_checked" : e.flags & CheckFailed ? "failed" : "ok");
         break;
     case CrcReceived: // Whole: 4, 5 or 6 hex digits (CRC-15, -17, -21).
         if (linVerified(e)) hex(e.aux & 0xFFu, 2);
@@ -492,6 +507,7 @@ bool DecodeCsvStream::simple(unsigned column, const DecodeEvent &e) {
         else if (oneWireRom(e)) hex(element(*set_, e, 7), 2);
         else if (modbusChecked(e)) hex(ModbusDecoder::crcReceived(e), 4);
         else if (e.kind == DshotFrame) hex(DshotDecoder::crcReceived(e), 1);
+        else if (e.kind == UsbPdMessage && UsbPdDecoder::crc(*set_, e, pdReceived, pdCalculated)) hex(pdReceived, 8);
         break;
     case CrcCalculated:
         if (linVerified(e)) hex((e.aux >> 8) & 0xFFu, 2);
@@ -499,6 +515,7 @@ bool DecodeCsvStream::simple(unsigned column, const DecodeEvent &e) {
         else if (oneWireRom(e)) hex(OneWireDecoder::romCrc(e), 2);
         else if (modbusChecked(e)) hex(ModbusDecoder::crcCalculated(e), 4);
         else if (e.kind == DshotFrame) hex(DshotDecoder::crcComputed(e), 1);
+        else if (e.kind == UsbPdMessage && UsbPdDecoder::crc(*set_, e, pdReceived, pdCalculated)) hex(pdCalculated, 8);
         break;
     case Ack:
         // I2C: the transaction's summary, on its last segment (earlier ones hold it as it was then).

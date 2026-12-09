@@ -73,6 +73,7 @@ const char *lineRole(Protocol p, bool first, const decoding::Settings &s) { // T
     case Protocol::Ws2812: return "DIN";
     case Protocol::Ir: return "IR";
     case Protocol::Dshot: return "SIG";
+    case Protocol::UsbPd: return "CC";
     case Protocol::Mdio: return (s.channel == 0) == first ? "MDC" : "MDIO";
     case Protocol::I2c: return (s.i2c.sdaChannel == 0) == first ? "SDA" : "SCL";
     case Protocol::Spi: return (s.spi.clockChannel == 0) == first ? "SCLK" : tr(TextId::DecoderDataLine);
@@ -107,6 +108,7 @@ void DecoderProperties::layout() {
     case Protocol::Sbus: for (R r : {R::Line, R::IdleLevel}) add(r); break; // 100 kBd 8E2; the toggle picks the polarity.
     case Protocol::Crsf: for (R r : {R::Line, R::IdleLevel}) add(r); break; // 420 kBd 8N1; idle high by default.
     case Protocol::Dshot: for (R r : {R::Line, R::IdleLevel}) add(r); break; // Auto bit rate.
+    case Protocol::UsbPd: add(R::Line); break; // CC1 or CC2; BMC at a tracked 300 kbit/s.
     case Protocol::Can: for (R r : {R::CanSource, R::CanBitrate, R::SamplePoint, R::DataBitrate, R::DataSamplePoint}) add(r); break;
     case Protocol::Rs485: case Protocol::Dmx512: case Protocol::Modbus:
         add(R::Rs485Source);

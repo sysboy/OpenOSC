@@ -13,6 +13,7 @@
 #include "openosc/decode/protocols/dshot.hpp"
 #include "openosc/decode/protocols/spi.hpp"
 #include "openosc/decode/protocols/uart.hpp"
+#include "openosc/decode/protocols/usb_pd.hpp"
 #include "openosc/decode/protocols/ws2812.hpp"
 #include "openosc/decode/settings.hpp"
 #include <new>
@@ -66,6 +67,7 @@ private:
         protocols::SbusDecoder sbus;
         protocols::CrsfDecoder crsf;
         protocols::DshotDecoder dshot;
+        protocols::UsbPdDecoder usbPd;
         Storage() {}
     };
     alignas(Storage) unsigned char storage_[sizeof(Storage)];

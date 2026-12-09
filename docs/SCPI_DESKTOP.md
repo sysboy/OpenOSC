@@ -454,12 +454,28 @@ The single-ended serial and motor-signal decoders report these CSV events.
 | SBUS | `sbus_frame`, `sbus_fragment` | Up to 16 channel values in `data_hex`, each written as four hexadecimal digits. |
 | CRSF | `crsf_frame`, `crsf_fragment` | Frame type in `id_hex`, payload bytes in `data_hex`, CRC-8 result in `crc_state`. |
 | DShot | `dshot_frame`, `dshot_fragment`, `dshot_telemetry` | The 11-bit command value or 12-bit telemetry value in `id_hex`. |
+| USB PD | `usb_pd_message`, `usb_pd_reset`, `usb_pd_fragment` | A message: the ordered set (0 SOP, 1 SOP', 2 SOP'', 3 SOP'_Debug, 4 SOP''_Debug) followed by the 16-bit message header in `id_hex` (19 bits); the bytes before the CRC in `data_hex` (more than 255: the rest in a `CONT` row of the same group, which also holds the CRC); CRC-32 in `crc_received`, `crc_calculated` and `crc_state`. A reset: 1 (Hard Reset) or 2 (Cable Reset) in `id_hex`. |
 
 MAVLink uses the shared UART baud rate and polarity with fixed 8N1 framing.
 CRSF uses 420 kbaud, fixed 8N1 framing and the shared UART polarity.
 SBUS uses 100 kbaud and 8E2. Use `DEC:SBUS:POL` to choose the signal's idle level.
 DShot detects the bit rate from the capture. Select bidirectional mode to
 decode the ESC's telemetry replies.
+
+USB PD reads the BMC signal on one CC wire (CC1 or CC2, whichever carries the
+messages). Set that channel's threshold to about 0.55 V: the transmitter drives
+between 0 V and about 1.1 V. Between messages CC rests at the level its pull-up and
+pull-down give it: about 0.4 V with a Default USB Rp (below the threshold), about
+0.9 V or 1.7 V with a 1.5 A or 3.0 A Rp (above it). Either is fine: the decoder
+does not depend on the signal's polarity, and it ignores the edge where the
+transmitter lets CC return to that level. It follows the bit rate within the
+specification's 270 to 330 kbit/s, recognises SOP, SOP', SOP'', the two debug
+ordered sets, Hard Reset and Cable Reset (three of four K-codes suffice), and
+tolerates a preamble bit received wrong. The table names each message and shows
+the power offers of Source, Sink and EPR Capabilities and the offer a Request or
+EPR_Request selects (`?` when those capabilities are not in the capture, or came
+before a Hard Reset). Use at least 3 MS/s; fewer than ten points a bit set
+`FS_LOW`, and below 1.2 MS/s nothing is decoded.
 
 A `DEC:RES?` status of `ac_coupled` means a required DC-coupled input for RS-485,
 DMX512 or Modbus RTU is AC coupled.
@@ -475,7 +491,7 @@ was being edited on the instrument at that moment, the edit is discarded.
 
 | Command | Result |
 | --- | --- |
-| `DEC:PROT <name>` | Select a protocol and switch the decoder on. The names are `UART`, `I2C`, `SPI`, `LIN`, `CAN`, `CANFD`, `RS232`, `RS485`, `DMX512`, `ONEWIRE`, `MODBUS`, `WS2812`, `IR`, `MDIO`, `MAVLINK`, `SBUS`, `CRSF`, `DSHOT`. |
+| `DEC:PROT <name>` | Select a protocol and switch the decoder on. The names are `UART`, `I2C`, `SPI`, `LIN`, `CAN`, `CANFD`, `RS232`, `RS485`, `DMX512`, `ONEWIRE`, `MODBUS`, `WS2812`, `IR`, `MDIO`, `MAVLINK`, `SBUS`, `CRSF`, `DSHOT`, `USBPD`. |
 | `DEC:PROT OFF` | Switch the decoder off. The protocol and all of its settings are kept. |
 | `DEC:STAT ON\|OFF` | Switch the decoder on with the protocol it last used, or off. `1` and `0` also work. |
 | `DEC:STAT?` | `1` while the decoder is on, `0` while it is off. |
@@ -502,7 +518,7 @@ and keywords are case-insensitive, in their short or long form.
 | `DEC:UART:STOP 1\|1.5\|2` | stop bits | `1` | UART, RS-232, RS-485, Modbus RTU |
 | `DEC:UART:BITO LSBF\|MSBF` | bit order | `LSBF` | UART, RS-232, RS-485 |
 | `DEC:UART:POL NORM\|INV` | idle high, idle low | `NORM` | UART, MAVLink, CRSF |
-| `DEC:UART:SOUR CHAN1\|CHAN2` | shared single-ended input channel | `CHAN1` | UART, RS-232, LIN, 1-Wire, WS2812, IR remote (NEC, RC-5, RC-6), RS-485, DMX512 and Modbus RTU receiver mode; MDIO (MDC channel); MAVLink, SBUS, CRSF, DShot |
+| `DEC:UART:SOUR CHAN1\|CHAN2` | shared single-ended input channel | `CHAN1` | UART, RS-232, LIN, 1-Wire, WS2812, IR remote (NEC, RC-5, RC-6), RS-485, DMX512 and Modbus RTU receiver mode; MDIO (MDC channel); MAVLink, SBUS, CRSF, DShot, USB PD (CC) |
 | `DEC:SBUS:POL NORM\|INV` | idle high, idle low | `INV` | SBUS |
 | `DEC:DSHOT:MODE NORM\|BID` | unidirectional, bidirectional | `NORM` | DShot |
 | `DEC:RS232:THR <V>` | −25 to 25 V | 0 V | RS-232 |

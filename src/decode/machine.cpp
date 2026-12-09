@@ -84,6 +84,7 @@ bool ProtocolMachine::configure(const Settings &s, const scope::FrameMetadata &m
         o.bidirectional = s.dshotBidirectional;
         return emplace<DshotDecoder>().configure(o, fs);
     }
+    case Protocol::UsbPd: return emplace<UsbPdDecoder>().configure(fs); // BMC: bit rate tracked, any polarity.
     default: decoder_ = nullptr; return false;
     }
 }
@@ -105,6 +106,7 @@ uint32_t ProtocolMachine::dropped() const {
     case Protocol::Sbus: return as<SbusDecoder>().dropped();
     case Protocol::Crsf: return as<CrsfDecoder>().dropped();
     case Protocol::Dshot: return as<DshotDecoder>().dropped();
+    case Protocol::UsbPd: return as<UsbPdDecoder>().dropped();
     case Protocol::I2c: return as<I2cDecoder>().dropped();
     case Protocol::Spi: return as<SpiDecoder>().dropped();
     case Protocol::Lin: return as<LinDecoder>().dropped();

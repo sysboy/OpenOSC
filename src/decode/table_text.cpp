@@ -7,6 +7,7 @@
 #include "openosc/decode/protocols/sbus.hpp"
 #include "openosc/decode/protocols/crsf.hpp"
 #include "openosc/decode/protocols/dshot.hpp"
+#include "openosc/decode/protocols/usb_pd.hpp"
 #include "openosc/decode/protocols/ws2812.hpp"
 #include "openosc/decode/protocols/ir.hpp"
 #include "openosc/decode/protocols/mdio.hpp"
@@ -124,6 +125,122 @@ void dshotEdtLabel(const DecodeEvent &e, char *out, unsigned cap) {
     default: std::snprintf(out, cap, "status %02X", val); return; // EdtStatus (0xE).
     }
 }
+// USB PD: the message's sender for the ID column. SOP: its power role; SOP'/SOP'': the ordered set.
+void usbPdId(const DecodeEvent &e, char *id, unsigned idSize) {
+    const unsigned s = UsbPdDecoder::sop(e), h = UsbPdDecoder::header(e);
+    if (s == UsbPdDecoder::SopPlain) std::snprintf(id, idSize, "%s", UsbPdDecoder::powerRole(h) ? "SRC" : "SNK");
+    else std::snprintf(id, idSize, "%s", s == UsbPdDecoder::SopPrime ? "S'" : s == UsbPdDecoder::SopDoublePrime ? "S''" : "DBG");
+}
+bool usbPdRequest(unsigned h) { // Request or EPR_Request: the first data object is an RDO.
+    return !UsbPdDecoder::extended(h) && UsbPdDecoder::dataObjects(h) &&
+           (UsbPdDecoder::messageType(h) == 2 || UsbPdDecoder::messageType(h) == 9);
+}
+// Detail lines of a message before its objects: header, CRC, bit rate, and an extended header's.
+unsigned usbPdHead(const DecodeEvent &e) {
+    return 3u + (UsbPdDecoder::headerKnown(e) && UsbPdDecoder::extended(UsbPdDecoder::header(e)) &&
+                 !UsbPdDecoder::continuation(e) ? 1u : 0u);
+}
+// The message name, then what its objects say: the PDOs of capabilities, a Request's choice.
+void usbPdSummary(const ResultSet &set, unsigned index, Writer &w) {
+    const auto &e = set.event(index);
+    const unsigned h = UsbPdDecoder::header(e);
+    const char *name = UsbPdDecoder::messageName(h);
+    if (name) w.add("%s", name);
+    else w.add("%s%u", UsbPdDecoder::extended(h) ? "ext" : UsbPdDecoder::dataObjects(h) ? "data" : "ctl", UsbPdDecoder::messageType(h));
+    char text[32];
+    uint32_t v = 0;
+    unsigned eh = 0;
+    if (UsbPdDecoder::extendedHeader(set, e, eh) && UsbPdDecoder::chunked(eh) &&
+        (UsbPdDecoder::chunkNumber(eh) || UsbPdDecoder::requestChunk(eh))) // A later chunk, or the request for one.
+        w.add(UsbPdDecoder::requestChunk(eh) ? " req c%u" : " c%u", UsbPdDecoder::chunkNumber(eh));
+    if (UsbPdDecoder::capabilities(h)) { // Every PDO while it fits, with room kept for '~' before the last.
+        const unsigned count = UsbPdDecoder::objects(set, e);
+        unsigned shown = count; // After the last PDO not 0, no '~' is needed.
+        while (shown && UsbPdDecoder::object(set, e, shown - 1, v) && !v) --shown;
+        bool first = true;
+        for (unsigned i = 0; i < shown && UsbPdDecoder::object(set, e, i, v); ++i) {
+            if (!v) continue; // An unused SPR position of EPR capabilities: in Detail only.
+            UsbPdDecoder::pdoText(v, text, sizeof text);
+            const unsigned need = unsigned(std::strlen(text)) + (first ? 1u : 2u) + (i + 1 < shown ? 1u : 0u);
+            if (w.used + need > w.width) { w.add("~"); return; }
+            w.add(first ? " %s" : ", %s", text);
+            first = false;
+        }
+    } else if (usbPdRequest(h) && UsbPdDecoder::object(set, e, 0, v)) { // The choice; its raw RDO is in Detail.
+        const uint32_t pdo = UsbPdDecoder::requestedPdo(set, index);
+        if (pdo) UsbPdDecoder::rdoText(v, pdo, text, sizeof text);
+        else std::snprintf(text, sizeof text, "#%u ?", unsigned(v >> 28));
+        if (!w.add(" %s", text)) w.add(" #%u~", unsigned(v >> 28));
+    }
+}
+// Detail lines of a USB PD event: header, CRC and bit rate, then one line an object stored.
+void usbPdLine(const ResultSet &set, unsigned index, const Settings &s, unsigned n, Writer &w) {
+    const auto &e = set.event(index);
+    char r[24] = "?";
+    if (set.samplesPerSecond.valid() && UsbPdDecoder::bitQ4(e))
+        TableText::quantity(set.samplesPerSecond.value() * 16.0 / double(UsbPdDecoder::bitQ4(e)), "bit/s", r, sizeof r);
+    if (e.kind == UsbPdReset) {
+        if (n == 0) w.add("%s", UsbPdDecoder::resetKind(e) == UsbPdDecoder::HardReset ? "Hard Reset" : "Cable Reset");
+        else w.add("%s CC CH%u", r, set.channel + 1u);
+        return;
+    }
+    if (e.kind == UsbPdFragment) {
+        if (n == 0) w.add("BMC bits, no ordered set");
+        else w.add("CC CH%u", set.channel + 1u);
+        return;
+    }
+    const unsigned h = UsbPdDecoder::header(e);
+    if (n == 0 && UsbPdDecoder::continuation(e)) { // The bytes after the first 255, then the CRC.
+        w.add("bytes 256-%u of the message", 255u + e.count);
+        return;
+    }
+    if (n == 0) {
+        if (!UsbPdDecoder::headerKnown(e)) { w.add("%s  header not received", UsbPdDecoder::sopName(UsbPdDecoder::sop(e))); return; }
+        static constexpr const char *revisions[] = {"1.0", "2.0", "3.x", "?"};
+        w.add("%s rev %s id %u", UsbPdDecoder::sopName(UsbPdDecoder::sop(e)), revisions[UsbPdDecoder::revision(h)],
+              UsbPdDecoder::messageId(h));
+        if (UsbPdDecoder::sop(e) == UsbPdDecoder::SopPlain)
+            w.add(" %s %s", UsbPdDecoder::powerRole(h) ? "Source" : "Sink", UsbPdDecoder::dataRole(h) ? "DFP" : "UFP");
+        else w.add(" %s", UsbPdDecoder::powerRole(h) ? "cable" : "port");
+        return;
+    }
+    if (n == 1) { // Every line fits the 43 columns: at most "CRC bad rx 5DFAAC6E calc 5DFAAC6F" (33).
+        uint32_t rx = 0, calc = 0;
+        if (e.flags & NotChecked) w.add("CRC not received");
+        else if (UsbPdDecoder::continues(e)) w.add("CRC in the CONT row after it");
+        else if (!UsbPdDecoder::crc(set, e, rx, calc)) w.add("CRC not received");
+        else if (rx == calc) w.add("CRC %08lX ok", static_cast<unsigned long>(rx));
+        else w.add("CRC bad rx %08lX calc %08lX", static_cast<unsigned long>(rx), static_cast<unsigned long>(calc));
+        return;
+    }
+    if (n == 2) {
+        w.add("%s CC CH%u", r, set.channel + 1u);
+        return;
+    }
+    const unsigned head = usbPdHead(e);
+    if (n == 3 && head == 4) { // The extended header: "chunk 15 request, data size 511" at most.
+        unsigned eh = 0;
+        if (!UsbPdDecoder::extendedHeader(set, e, eh)) w.add("extended header not received");
+        else if (!UsbPdDecoder::chunked(eh)) w.add("unchunked, data size %u", UsbPdDecoder::dataSize(eh));
+        else w.add("chunk %u%s, data size %u", UsbPdDecoder::chunkNumber(eh), UsbPdDecoder::requestChunk(eh) ? " request" : "",
+                   UsbPdDecoder::dataSize(eh));
+        return;
+    }
+    const unsigned i = n - head;
+    uint32_t v = 0;
+    if (!UsbPdDecoder::object(set, e, i, v)) return;
+    char text[40];
+    if (UsbPdDecoder::capabilities(h)) {
+        UsbPdDecoder::pdoText(v, text, sizeof text);
+        w.add("PDO%u %s", UsbPdDecoder::firstObject(set, e) + i + 1u, text);
+    } else if (usbPdRequest(h) && i == 0) {
+        UsbPdDecoder::rdoText(v, UsbPdDecoder::requestedPdo(set, index), text, sizeof text);
+        w.add("RDO %s%s", text, (v >> 26 & 1u) ? " mismatch" : ""); // B26: Capability Mismatch (§6.4.2).
+    } else if (usbPdRequest(h) && UsbPdDecoder::messageType(h) == 9 && i == 1) { // EPR_Request: the PDO it copies.
+        UsbPdDecoder::pdoText(v, text, sizeof text);
+        w.add("PDO %s", text);
+    } else w.add("DO%u %08lX", i + 1u, static_cast<unsigned long>(v));
+}
 // ID and DATA of event `index`, by its protocol and kind. CAN frames are read through CanFdView (the one
 // reader of Classical and FD frames the table, Detail and the CSV share); one it refuses shows "bad".
 void describe(const ResultSet &set, unsigned index, char *id, unsigned idSize, char *data, unsigned dataWidth) {
@@ -133,7 +250,7 @@ void describe(const ResultSet &set, unsigned index, char *id, unsigned idSize, c
     if (e.flags & DecodeEvent::Continued) w.add("+");
     switch (e.kind) {
     case UartBreak: case DmxBreak: w.add("BREAK"); return;
-    case UartFragment: case I2cFragment: case LinFragment: case CanFragment: case DmxFragment: case OneWireFragment: case ModbusFragment: case Ws2812Fragment: case IrFragment: case MdioFragment: case MavlinkFragment: case SbusFragment: case CrsfFragment: case DshotFragment:
+    case UartFragment: case I2cFragment: case LinFragment: case CanFragment: case DmxFragment: case OneWireFragment: case ModbusFragment: case Ws2812Fragment: case IrFragment: case MdioFragment: case MavlinkFragment: case SbusFragment: case CrsfFragment: case DshotFragment: case UsbPdFragment:
         w.add("fragment");
         return;
     case OneWireTransaction: // The ROM command, then the bytes after it.
@@ -199,6 +316,16 @@ void describe(const ResultSet &set, unsigned index, char *id, unsigned idSize, c
         w.add("%lu eRPM  %lu us", erpm, static_cast<unsigned long>(p));
         return;
     }
+    case UsbPdMessage: // The sender, then the message and its objects.
+        if (!UsbPdDecoder::headerKnown(e)) { w.add("%s ..", UsbPdDecoder::sopName(UsbPdDecoder::sop(e))); return; }
+        usbPdId(e, id, idSize);
+        if (UsbPdDecoder::continuation(e)) elements(set, e, w); // The rest of a long message: its bytes.
+        else usbPdSummary(set, index, w);
+        return;
+    case UsbPdReset:
+        std::snprintf(id, idSize, "RST");
+        w.add("%s", UsbPdDecoder::resetKind(e) == UsbPdDecoder::HardReset ? "Hard Reset" : "Cable Reset");
+        return;
     case Ws2812Pixel: std::snprintf(id, idSize, "%u", Ws2812Decoder::led(e)); break; // The LED number, then green, red, blue.
     case IrNecRepeat: w.add("repeat"); return;
     case IrRc5Frame: std::snprintf(id, idSize, "%02X", IrDecoder::address(e)); break; // Address, command.
@@ -263,6 +390,9 @@ const char *kindName(uint8_t kind) {
     case DshotFrame: return "DShot frame";
     case DshotFragment: return "DShot fragment";
     case DshotTelemetry: return "DShot telemetry";
+    case UsbPdMessage: return "USB PD message";
+    case UsbPdReset: return "USB PD reset";
+    case UsbPdFragment: return "USB PD fragment";
     default: return "event";
     }
 }
@@ -288,6 +418,7 @@ const char *modbusFunction(unsigned code) {
 // Detail: the lines of an event's own protocol fields (two, CAN frames more), then its thresholds.
 unsigned protocolLines(const ResultSet &set, unsigned index) {
     const auto &e = set.event(index);
+    if (e.kind == UsbPdMessage) return usbPdHead(e) + UsbPdDecoder::objects(set, e); // Only the objects stored.
     if (e.kind != CanFrame) return 2;
     return (e.field & canfd::Fdf) ? 6 : 3;
 }
@@ -379,6 +510,7 @@ void qualityLine(const ResultSet &set, Writer &w) {
 void protocolLine(const ResultSet &set, unsigned index, const Settings &s, unsigned n, Writer &w) {
     const auto &e = set.event(index);
     if (e.kind == CanFrame) { canLine(set, index, s, n, w); return; }
+    if (protocolOf(e.kind) == 16) { usbPdLine(set, index, s, n, w); return; }
     if (n == 0) {
         switch (protocolOf(e.kind)) {
         case 1: {
@@ -655,7 +787,7 @@ void TableText::header(const ResultSet *set, const Unit &unit, Line &out) {
 const char *TableText::code(const DecodeEvent &e) {
     const unsigned protocol = protocolOf(e.kind);
     if (e.flags & StuffError) return "STF";
-    if (e.flags & CheckFailed) return protocol == 5 || e.kind == OneWireTransaction || e.kind == ModbusFrame || e.kind == MavlinkFrame || e.kind == CrsfFrame || e.kind == DshotFrame || e.kind == DshotTelemetry ? "CRC" : protocol == 6 ? "LEN" : "CHK";
+    if (e.flags & CheckFailed) return protocol == 5 || e.kind == OneWireTransaction || e.kind == ModbusFrame || e.kind == MavlinkFrame || e.kind == CrsfFrame || e.kind == DshotFrame || e.kind == DshotTelemetry || protocol == 16 ? "CRC" : protocol == 6 ? "LEN" : "CHK";
     if (e.flags & ParityError) return "PE";
     if (e.flags & Framing) return protocol == 1 || protocol == 4 || protocol == 6 || protocol == 12 || protocol == 13 || protocol == 14 || e.kind == ModbusFrame ? "FE" : "FRM";
     if (e.flags & SyncError) return protocol == 6 || protocol == 7 || protocol == 8 || protocol == 9 || protocol == 10 ? "TIM" : "SYN";
@@ -703,6 +835,16 @@ void TableText::label(const ResultSet &set, unsigned index, char *out, unsigned 
         }
         return;
     }
+    if (e.kind == UsbPdMessage && UsbPdDecoder::headerKnown(e)) { // The message name (annotations are short).
+        const char *name = UsbPdDecoder::messageName(UsbPdDecoder::header(e)), *more = UsbPdDecoder::continuation(e) ? "+" : "";
+        if (name) std::snprintf(out, capacity, "%s%s", more, name);
+        else std::snprintf(out, capacity, "%st%u", more, UsbPdDecoder::messageType(UsbPdDecoder::header(e)));
+        return;
+    }
+    if (e.kind == UsbPdReset) {
+        std::snprintf(out, capacity, "%s", UsbPdDecoder::resetKind(e) == UsbPdDecoder::HardReset ? "HardRst" : "CblRst");
+        return;
+    }
     char id[16], data[16];
     describe(set, index, id, sizeof id, data, 7);
     const bool hasId = std::strcmp(id, "--") != 0;
@@ -739,7 +881,7 @@ void TableText::label(const ResultSet &set, unsigned index, char *out, unsigned 
     else { // The first element, or the whole data word ("fragment" fits as "fragme~": shown as "..").
         if (char *space = std::strchr(data, ' ')) *space = 0;
         std::snprintf(out, capacity, "%s", e.kind == UartFragment || e.kind == I2cFragment || e.kind == LinFragment ||
-                                               e.kind == CanFragment || e.kind == DmxFragment || e.kind == OneWireFragment || e.kind == ModbusFragment || e.kind == Ws2812Fragment || e.kind == IrFragment || e.kind == MdioFragment || e.kind == MavlinkFragment || e.kind == SbusFragment || e.kind == CrsfFragment || e.kind == DshotFragment ? ".." : data);
+                                               e.kind == CanFragment || e.kind == DmxFragment || e.kind == OneWireFragment || e.kind == ModbusFragment || e.kind == Ws2812Fragment || e.kind == IrFragment || e.kind == MdioFragment || e.kind == MavlinkFragment || e.kind == SbusFragment || e.kind == CrsfFragment || e.kind == DshotFragment || e.kind == UsbPdFragment ? ".." : data);
     }
 }
 void TableText::row(const ResultSet &set, unsigned index, const Unit &unit, bool selected, Line &out) {
@@ -818,7 +960,8 @@ bool TableText::detail(const ResultSet &set, unsigned index, const Settings &s, 
     const bool words = elementBytes(e.format) == 2;
     const unsigned per = words ? 6 : 8, from = (line - first) * per, count = detailCount(set, index);
     if (from >= count) return false;
-    w.add("%03u", from + (e.kind == DmxPacket ? DmxDecoder::firstSlot(set, index) : 0u)); // DMX512: the slot number.
+    // DMX512: the slot number; a USB PD CONT row: the byte's place in the message.
+    w.add("%03u", from + (e.kind == DmxPacket ? DmxDecoder::firstSlot(set, index) : UsbPdDecoder::continuation(e) ? 255u : 0u));
     for (unsigned i = from; i < from + per && i < count; ++i) w.add(words ? " %04X" : " %02X", detailElement(set, index, i));
     if (!words) {
         w.add("  ");
